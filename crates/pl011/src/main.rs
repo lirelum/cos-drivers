@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-//! PL011 UART driver. The substrate maps the UART page at
-//! `substrate_abi::device_info().mmio_vaddr` in the driver's own VSpace.
+//! PL011 UART driver. `Driver::attach` maps the registers of the device it is
+//! given.
 //!
 //! The owner mints a `SerialFactory`, which opens a separately badged
 //! `ByteSink` for each client. The driver expands LF to CRLF on output.
@@ -10,15 +10,17 @@
 use core::ptr;
 
 use cos_sdk::{
-    BYTE_SINK_SCHEMA_HASH, ByteSink, CAP_NONE, CapHandle, FacetTable, IpcError, MAX_INLINE_PAYLOAD,
-    OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH,
-    SchemaHash, SerialFactory, dispatch_byte_sink, dispatch_owner_facet, dispatch_serial_factory,
-    drop_cap, mint_facet, recv_raw, reply_recv_raw, self_info,
+    BYTE_SINK_SCHEMA_HASH, ByteSink, CAP_NONE, CapHandle, DRIVER_SCHEMA_HASH, DeviceClient, Driver,
+    FacetTable, IpcError, MAX_INLINE_PAYLOAD, OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH,
+    OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH, SchemaHash, SerialFactory, dispatch_byte_sink,
+    dispatch_driver, dispatch_owner_facet, dispatch_serial_factory, drop_cap, map_device_region,
+    mint_facet, recv_raw, reply_recv_raw, self_info,
 };
 
 const FACET_OWNER: u32 = 1;
 const FACET_FACTORY: u32 = 2;
 const FACET_BYTE_SINK: u32 = 3;
+const FACET_DRIVER: u32 = 4;
 
 const PL011_DR_OFFSET: usize = 0x000;
 const PL011_FR_OFFSET: usize = 0x018;
@@ -52,28 +54,35 @@ impl Pl011Uart {
 
 struct Pl011Server {
     self_ep: CapHandle,
-    uart: Pl011Uart,
+    uart: Option<Pl011Uart>,
     facets: FacetTable<32>,
     next_client_id: u64,
 }
 
 impl OwnerFacet for Pl011Server {
     fn mint_facet(&mut self, schema_hash: SchemaHash, _config: u64) -> Result<CapHandle, IpcError> {
+        if schema_hash == DRIVER_SCHEMA_HASH {
+            let badge = self.facets.allocate(DRIVER_SCHEMA_HASH, FACET_DRIVER, 0)?;
+            return mint_facet(self.self_ep, badge, true);
+        }
         if schema_hash != SERIAL_FACTORY_SCHEMA_HASH {
             return Err(IpcError::InterfaceMismatch);
         }
-        let badge = self.facets.allocate(SERIAL_FACTORY_SCHEMA_HASH, FACET_FACTORY, 0)?;
+        let badge = self
+            .facets
+            .allocate(SERIAL_FACTORY_SCHEMA_HASH, FACET_FACTORY, 0)?;
         mint_facet(self.self_ep, badge, false)
     }
 
     fn interface_count(&mut self) -> Result<u32, IpcError> {
-        Ok(2)
+        Ok(3)
     }
 
     fn interface_at(&mut self, index: u32) -> Result<SchemaHash, IpcError> {
         match index {
             0 => Ok(SERIAL_FACTORY_SCHEMA_HASH),
             1 => Ok(BYTE_SINK_SCHEMA_HASH),
+            2 => Ok(DRIVER_SCHEMA_HASH),
             _ => Err(IpcError::InvalidArg),
         }
     }
@@ -93,8 +102,22 @@ impl SerialFactory for Pl011Server {
 
 impl ByteSink for Pl011Server {
     fn write(&mut self, data: &[u8]) -> Result<u32, IpcError> {
-        self.uart.write_bytes(data);
+        self.uart
+            .as_ref()
+            .ok_or(IpcError::Internal)?
+            .write_bytes(data);
         Ok(data.len() as u32)
+    }
+}
+
+impl Driver for Pl011Server {
+    fn attach(&mut self, device: CapHandle) -> Result<(), IpcError> {
+        if self.uart.is_some() {
+            return Err(IpcError::Busy);
+        }
+        let (base, _) = map_device_region(DeviceClient::from_cap(device).registers()?)?;
+        self.uart = Some(Pl011Uart { base });
+        Ok(())
     }
 }
 
@@ -103,12 +126,9 @@ fn pl011_main() {
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
-    let dev = substrate_abi::device_info();
     let mut server = Pl011Server {
         self_ep,
-        uart: Pl011Uart {
-            base: dev.mmio_vaddr as usize,
-        },
+        uart: None,
         facets,
         next_client_id: 1,
     };
@@ -140,6 +160,13 @@ fn pl011_main() {
                             &mut reply_buf,
                         ),
                         FACET_BYTE_SINK => dispatch_byte_sink(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
+                        FACET_DRIVER => dispatch_driver(
                             &mut server,
                             req.method_id,
                             payload,

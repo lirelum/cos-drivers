@@ -9,16 +9,21 @@ mod device;
 
 use cos_sdk::{
     BLOCK_DEVICE_SCHEMA_HASH, BLOCK_FACTORY_SCHEMA_HASH, BlockDevice, BlockFactory, CAP_NONE,
-    CapHandle, FacetTable, IpcError, MAX_INLINE_PAYLOAD, OWNER_FACET_BADGE,
-    OWNER_FACET_SCHEMA_HASH, OwnerFacet, SECTOR_SIZE, SchemaHash, buffer_map, buffer_unmap,
-    dispatch_block_device, dispatch_block_factory, dispatch_owner_facet, drop_cap, mint_facet,
-    recv_raw, reply_recv_raw, self_info,
+    CapHandle, DRIVER_SCHEMA_HASH, DeviceClient, Driver, FacetTable, IpcError, MAX_INLINE_PAYLOAD,
+    OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, OwnerFacet, SECTOR_SIZE, SchemaHash, buffer_map,
+    buffer_unmap, dispatch_block_device, dispatch_block_factory, dispatch_driver,
+    dispatch_owner_facet, drop_cap, map_device_region, mint_facet, recv_raw, reply_recv_raw,
+    self_info,
 };
 use device::{MAX_CHUNK_SECTORS, VirtioBlkDevice};
+
+/// The device puts its queue in the first DMA page and its data in the second.
+const PAGE: usize = 0x1000;
 
 const FACET_OWNER: u32 = 1;
 const FACET_FACTORY: u32 = 2;
 const FACET_BLOCK_DEVICE: u32 = 3;
+const FACET_DRIVER: u32 = 4;
 
 enum Operation {
     Read,
@@ -65,9 +70,8 @@ impl VirtioBlkServer {
             // use a writable mapping, and both slices expire before unmapping.
             match operation {
                 Operation::Read => {
-                    let dst = unsafe {
-                        core::slice::from_raw_parts_mut(vaddr as *mut u8, total_bytes)
-                    };
+                    let dst =
+                        unsafe { core::slice::from_raw_parts_mut(vaddr as *mut u8, total_bytes) };
                     sectors
                         .zip(dst.chunks_mut(CHUNK_BYTES))
                         .try_for_each(|(sector, chunk)| dev.read_chunk(sector, chunk))
@@ -88,6 +92,10 @@ impl VirtioBlkServer {
 
 impl OwnerFacet for VirtioBlkServer {
     fn mint_facet(&mut self, schema_hash: SchemaHash, _config: u64) -> Result<CapHandle, IpcError> {
+        if schema_hash == DRIVER_SCHEMA_HASH {
+            let badge = self.facets.allocate(DRIVER_SCHEMA_HASH, FACET_DRIVER, 0)?;
+            return mint_facet(self.self_ep, badge, true);
+        }
         if schema_hash != BLOCK_FACTORY_SCHEMA_HASH {
             return Err(IpcError::InterfaceMismatch);
         }
@@ -98,13 +106,14 @@ impl OwnerFacet for VirtioBlkServer {
     }
 
     fn interface_count(&mut self) -> Result<u32, IpcError> {
-        Ok(2)
+        Ok(3)
     }
 
     fn interface_at(&mut self, index: u32) -> Result<SchemaHash, IpcError> {
         match index {
             0 => Ok(BLOCK_FACTORY_SCHEMA_HASH),
             1 => Ok(BLOCK_DEVICE_SCHEMA_HASH),
+            2 => Ok(DRIVER_SCHEMA_HASH),
             _ => Err(IpcError::InvalidArg),
         }
     }
@@ -124,7 +133,11 @@ impl BlockFactory for VirtioBlkServer {
 
 impl BlockDevice for VirtioBlkServer {
     fn capacity_sectors(&mut self) -> Result<u64, IpcError> {
-        Ok(self.dev.as_ref().ok_or(IpcError::Internal)?.capacity_sectors())
+        Ok(self
+            .dev
+            .as_ref()
+            .ok_or(IpcError::Internal)?
+            .capacity_sectors())
     }
 
     fn read_sectors(
@@ -146,25 +159,37 @@ impl BlockDevice for VirtioBlkServer {
     }
 }
 
+impl Driver for VirtioBlkServer {
+    fn attach(&mut self, device: CapHandle) -> Result<(), IpcError> {
+        if self.dev.is_some() {
+            return Err(IpcError::Busy);
+        }
+        let mut device = DeviceClient::from_cap(device);
+        let (registers, size) = map_device_region(device.registers()?)?;
+        let (dma, dma_size) = map_device_region(device.dma()?)?;
+        if dma_size < 2 * PAGE {
+            return Err(IpcError::InvalidArg);
+        }
+        self.dev = Some(VirtioBlkDevice::discover_and_init(
+            registers,
+            size,
+            dma,
+            device.dma_address(0)?,
+            dma + PAGE,
+            device.dma_address(PAGE as u64)?,
+        )?);
+        Ok(())
+    }
+}
+
 fn virtio_blk_main() {
     let self_ep = self_info().self_endpoint;
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
-    let dev_info = substrate_abi::device_info();
-    let dev = VirtioBlkDevice::discover_and_init(
-        dev_info.mmio_vaddr as usize,
-        dev_info.mmio_size as usize,
-        dev_info.dma0_vaddr as usize,
-        dev_info.dma0_paddr,
-        dev_info.dma1_vaddr as usize,
-        dev_info.dma1_paddr,
-    )
-    .ok();
-
     let mut server = VirtioBlkServer {
         self_ep,
-        dev,
+        dev: None,
         facets,
         next_client_id: 1,
     };
@@ -196,6 +221,13 @@ fn virtio_blk_main() {
                             &mut reply_buf,
                         ),
                         FACET_BLOCK_DEVICE => dispatch_block_device(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
+                        FACET_DRIVER => dispatch_driver(
                             &mut server,
                             req.method_id,
                             payload,
