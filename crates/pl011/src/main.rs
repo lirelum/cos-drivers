@@ -1,0 +1,167 @@
+#![no_std]
+#![no_main]
+
+//! PL011 UART driver object (zero seL4 dependencies).
+//!
+//! Runs isolated in its own VSpace with only the PL011 MMIO page mapped at
+//! `self_info().mmio_vaddr`. Exposes:
+//! - `OwnerFacet` (badge 1) to mint `SerialFactory`
+//! - `SerialFactory` to mint independently badged `ByteSink` client caps
+//! - `ByteSink` for writing bytes to the UART TX FIFO
+
+use core::ptr;
+
+use cos_sdk::{
+    BYTE_SINK_SCHEMA_HASH, ByteSink, CAP_NONE, CapHandle, FacetTable, IpcError, MAX_INLINE_PAYLOAD,
+    OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH,
+    SchemaHash, SerialFactory, dispatch_byte_sink, dispatch_owner_facet, dispatch_serial_factory,
+    mint_facet, recv_raw, reply_recv_raw, self_info,
+};
+
+const FACET_OWNER: u32 = 1;
+const FACET_FACTORY: u32 = 2;
+const FACET_BYTE_SINK: u32 = 3;
+
+const PL011_DR_OFFSET: usize = 0x000;
+const PL011_FR_OFFSET: usize = 0x018;
+const PL011_FR_TXFF: u32 = 1 << 5;
+
+struct Pl011Uart {
+    base: usize,
+}
+
+impl Pl011Uart {
+    fn put_byte(&self, b: u8) {
+        unsafe {
+            let fr = (self.base + PL011_FR_OFFSET) as *const u32;
+            let dr = (self.base + PL011_DR_OFFSET) as *mut u32;
+            while (ptr::read_volatile(fr) & PL011_FR_TXFF) != 0 {
+                core::hint::spin_loop();
+            }
+            ptr::write_volatile(dr, b as u32);
+        }
+    }
+
+    fn write_bytes(&self, data: &[u8]) {
+        for &b in data {
+            if b == b'\n' {
+                self.put_byte(b'\r');
+            }
+            self.put_byte(b);
+        }
+    }
+}
+
+struct Pl011Server {
+    self_ep: CapHandle,
+    uart: Pl011Uart,
+    facets: FacetTable<32>,
+    next_client_id: u64,
+}
+
+impl OwnerFacet for Pl011Server {
+    fn mint_facet(&mut self, schema_hash: SchemaHash, _config: u64) -> Result<CapHandle, IpcError> {
+        if schema_hash != SERIAL_FACTORY_SCHEMA_HASH {
+            return Err(IpcError::InterfaceMismatch);
+        }
+        let badge = self.facets.allocate(SERIAL_FACTORY_SCHEMA_HASH, FACET_FACTORY, 0)?;
+        mint_facet(self.self_ep, badge, false)
+    }
+
+    fn interface_count(&mut self) -> Result<u32, IpcError> {
+        Ok(2)
+    }
+
+    fn interface_at(&mut self, index: u32) -> Result<SchemaHash, IpcError> {
+        match index {
+            0 => Ok(SERIAL_FACTORY_SCHEMA_HASH),
+            1 => Ok(BYTE_SINK_SCHEMA_HASH),
+            _ => Err(IpcError::InvalidArg),
+        }
+    }
+}
+
+impl SerialFactory for Pl011Server {
+    fn open_byte_sink(&mut self) -> Result<CapHandle, IpcError> {
+        let client_id = self.next_client_id;
+        self.next_client_id += 1;
+        let badge = self
+            .facets
+            .allocate(BYTE_SINK_SCHEMA_HASH, FACET_BYTE_SINK, client_id)?;
+        // ByteSink never accepts incoming capabilities, so grant = false.
+        mint_facet(self.self_ep, badge, false)
+    }
+}
+
+impl ByteSink for Pl011Server {
+    fn write(&mut self, data: &[u8]) -> Result<u32, IpcError> {
+        self.uart.write_bytes(data);
+        Ok(data.len() as u32)
+    }
+}
+
+fn pl011_main() {
+    let info = self_info();
+    let self_ep = info.self_endpoint;
+    let mut facets = FacetTable::new();
+    let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
+
+    let mut server = Pl011Server {
+        self_ep,
+        uart: Pl011Uart {
+            base: info.mmio_vaddr as usize,
+        },
+        facets,
+        next_client_id: 1,
+    };
+
+    let mut req_buf = [0u8; MAX_INLINE_PAYLOAD];
+    let mut reply_buf = [0u8; MAX_INLINE_PAYLOAD];
+    let mut req = recv_raw(self_ep, &mut req_buf);
+
+    loop {
+        let res = if req.error != IpcError::Ok as u32 {
+            Err(IpcError::from_u32(req.error))
+        } else {
+            match server.facets.lookup(req.badge, req.schema_hash()) {
+                Ok(entry) => {
+                    let payload = &req_buf[..req.payload_len as usize];
+                    match entry.kind {
+                        FACET_OWNER => dispatch_owner_facet(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
+                        FACET_FACTORY => dispatch_serial_factory(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
+                        FACET_BYTE_SINK => dispatch_byte_sink(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
+                        _ => Err(IpcError::InterfaceMismatch),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        let send_len = match &res {
+            Ok((n, _)) => *n,
+            Err(_) => 0,
+        };
+        let _ = CAP_NONE;
+        req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
+    }
+}
+
+cos_sdk::entry!(pl011_main);
