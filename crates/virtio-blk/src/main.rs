@@ -1,12 +1,9 @@
 #![no_std]
 #![no_main]
 
-//! VirtIO MMIO v2 block driver object (zero seL4 dependencies).
-//!
-//! Exposes:
-//! - `OwnerFacet` (badge 1) to mint `BlockFactory`
-//! - `BlockFactory` to mint independently badged `BlockDevice` client caps
-//! - `BlockDevice` for synchronous sector I/O backed by cross-VSpace `Buffer`s
+//! The VirtIO MMIO v2 driver serves synchronous sector I/O over shared buffers.
+//! The owner mints a `BlockFactory`, which opens a separately badged
+//! `BlockDevice` for each client.
 
 mod device;
 
@@ -23,6 +20,11 @@ const FACET_OWNER: u32 = 1;
 const FACET_FACTORY: u32 = 2;
 const FACET_BLOCK_DEVICE: u32 = 3;
 
+enum Operation {
+    Read,
+    Write,
+}
+
 struct VirtioBlkServer {
     self_ep: CapHandle,
     dev: Option<VirtioBlkDevice>,
@@ -31,20 +33,56 @@ struct VirtioBlkServer {
 }
 
 impl VirtioBlkServer {
-    fn validate_range(&self, start_sector: u64, sector_count: u32) -> Result<usize, IpcError> {
-        if sector_count == 0 {
+    fn transfer(
+        &mut self,
+        operation: Operation,
+        start_sector: u64,
+        sector_count: u32,
+        buf_cap: CapHandle,
+    ) -> Result<u32, IpcError> {
+        if buf_cap == CAP_NONE || sector_count == 0 {
             return Err(IpcError::InvalidArg);
         }
-        let dev = self.dev.as_ref().ok_or(IpcError::Internal)?;
+        let dev = self.dev.as_mut().ok_or(IpcError::Internal)?;
         let end = start_sector
             .checked_add(sector_count as u64)
             .ok_or(IpcError::InvalidArg)?;
         if end > dev.capacity_sectors() {
             return Err(IpcError::InvalidArg);
         }
-        (sector_count as usize)
+        let total_bytes = (sector_count as usize)
             .checked_mul(SECTOR_SIZE)
-            .ok_or(IpcError::InvalidArg)
+            .ok_or(IpcError::InvalidArg)?;
+
+        // A disk read writes to the caller's buffer. A write only reads it.
+        let (vaddr, mapped_size) = buffer_map(buf_cap, matches!(operation, Operation::Read))?;
+        let result = if mapped_size < total_bytes {
+            Err(IpcError::BufferTooSmall)
+        } else {
+            const CHUNK_BYTES: usize = MAX_CHUNK_SECTORS * SECTOR_SIZE;
+            let sectors = (start_sector..end).step_by(MAX_CHUNK_SECTORS);
+            // SAFETY: the mapping covers the entire transfer. Only disk reads
+            // use a writable mapping, and both slices expire before unmapping.
+            match operation {
+                Operation::Read => {
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(vaddr as *mut u8, total_bytes)
+                    };
+                    sectors
+                        .zip(dst.chunks_mut(CHUNK_BYTES))
+                        .try_for_each(|(sector, chunk)| dev.read_chunk(sector, chunk))
+                }
+                Operation::Write => {
+                    let src =
+                        unsafe { core::slice::from_raw_parts(vaddr as *const u8, total_bytes) };
+                    sectors
+                        .zip(src.chunks(CHUNK_BYTES))
+                        .try_for_each(|(sector, chunk)| dev.write_chunk(sector, chunk))
+                }
+            }
+        };
+        let _ = buffer_unmap(vaddr);
+        result.map(|()| sector_count)
     }
 }
 
@@ -95,38 +133,7 @@ impl BlockDevice for VirtioBlkServer {
         sector_count: u32,
         buf_cap: CapHandle,
     ) -> Result<u32, IpcError> {
-        if buf_cap == CAP_NONE {
-            return Err(IpcError::InvalidArg);
-        }
-        let total_bytes = self.validate_range(start_sector, sector_count)?;
-        let (vaddr, mapped_size) = buffer_map(buf_cap, true)?;
-
-        let res = if mapped_size < total_bytes {
-            Err(IpcError::BufferTooSmall)
-        } else if let Some(dev) = self.dev.as_mut() {
-            let dst = unsafe { core::slice::from_raw_parts_mut(vaddr as *mut u8, total_bytes) };
-            let mut rem_sectors = sector_count as usize;
-            let mut cur_sector = start_sector;
-            let mut offset = 0usize;
-            let mut io_res = Ok(sector_count);
-            while rem_sectors > 0 {
-                let chunk_sectors = rem_sectors.min(MAX_CHUNK_SECTORS);
-                let chunk_bytes = chunk_sectors * SECTOR_SIZE;
-                if let Err(e) = dev.read_chunk(cur_sector, &mut dst[offset..offset + chunk_bytes]) {
-                    io_res = Err(e);
-                    break;
-                }
-                cur_sector += chunk_sectors as u64;
-                offset += chunk_bytes;
-                rem_sectors -= chunk_sectors;
-            }
-            io_res
-        } else {
-            Err(IpcError::Internal)
-        };
-
-        let _ = buffer_unmap(vaddr);
-        res
+        self.transfer(Operation::Read, start_sector, sector_count, buf_cap)
     }
 
     fn write_sectors(
@@ -135,44 +142,12 @@ impl BlockDevice for VirtioBlkServer {
         sector_count: u32,
         buf_cap: CapHandle,
     ) -> Result<u32, IpcError> {
-        if buf_cap == CAP_NONE {
-            return Err(IpcError::InvalidArg);
-        }
-        let total_bytes = self.validate_range(start_sector, sector_count)?;
-        let (vaddr, mapped_size) = buffer_map(buf_cap, false)?;
-
-        let res = if mapped_size < total_bytes {
-            Err(IpcError::BufferTooSmall)
-        } else if let Some(dev) = self.dev.as_mut() {
-            let src = unsafe { core::slice::from_raw_parts(vaddr as *const u8, total_bytes) };
-            let mut rem_sectors = sector_count as usize;
-            let mut cur_sector = start_sector;
-            let mut offset = 0usize;
-            let mut io_res = Ok(sector_count);
-            while rem_sectors > 0 {
-                let chunk_sectors = rem_sectors.min(MAX_CHUNK_SECTORS);
-                let chunk_bytes = chunk_sectors * SECTOR_SIZE;
-                if let Err(e) = dev.write_chunk(cur_sector, &src[offset..offset + chunk_bytes]) {
-                    io_res = Err(e);
-                    break;
-                }
-                cur_sector += chunk_sectors as u64;
-                offset += chunk_bytes;
-                rem_sectors -= chunk_sectors;
-            }
-            io_res
-        } else {
-            Err(IpcError::Internal)
-        };
-
-        let _ = buffer_unmap(vaddr);
-        res
+        self.transfer(Operation::Write, start_sector, sector_count, buf_cap)
     }
 }
 
 fn virtio_blk_main() {
-    let info = self_info();
-    let self_ep = info.self_endpoint;
+    let self_ep = self_info().self_endpoint;
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
@@ -237,10 +212,7 @@ fn virtio_blk_main() {
         if req.recv_cap != CAP_NONE {
             let _ = drop_cap(req.recv_cap);
         }
-        let (send_len, sent_cap) = match &res {
-            Ok((n, c)) => (*n, *c),
-            Err(_) => (0, CAP_NONE),
-        };
+        let (send_len, sent_cap) = res.unwrap_or((0, CAP_NONE));
         req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
         if sent_cap != CAP_NONE {
             let _ = drop_cap(sent_cap);

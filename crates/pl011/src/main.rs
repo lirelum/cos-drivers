@@ -1,13 +1,11 @@
 #![no_std]
 #![no_main]
 
-//! PL011 UART driver object (zero seL4 dependencies).
+//! PL011 UART driver. The substrate maps the UART page at
+//! `substrate_abi::device_info().mmio_vaddr` in the driver's own VSpace.
 //!
-//! Runs isolated in its own VSpace with only the PL011 MMIO page mapped at
-//! `self_info().mmio_vaddr`. Exposes:
-//! - `OwnerFacet` (badge 1) to mint `SerialFactory`
-//! - `SerialFactory` to mint independently badged `ByteSink` client caps
-//! - `ByteSink` for writing bytes to the UART TX FIFO
+//! The owner mints a `SerialFactory`, which opens a separately badged
+//! `ByteSink` for each client. The driver expands LF to CRLF on output.
 
 use core::ptr;
 
@@ -101,8 +99,7 @@ impl ByteSink for Pl011Server {
 }
 
 fn pl011_main() {
-    let info = self_info();
-    let self_ep = info.self_endpoint;
+    let self_ep = self_info().self_endpoint;
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
@@ -159,10 +156,7 @@ fn pl011_main() {
         if req.recv_cap != CAP_NONE {
             let _ = drop_cap(req.recv_cap);
         }
-        let (send_len, sent_cap) = match &res {
-            Ok((n, c)) => (*n, *c),
-            Err(_) => (0, CAP_NONE),
-        };
+        let (send_len, sent_cap) = res.unwrap_or((0, CAP_NONE));
         req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
         if sent_cap != CAP_NONE {
             let _ = drop_cap(sent_cap);
