@@ -10,3 +10,4 @@ bench = false
 
 [dependencies]
 cos-sdk = { path = "../../cos-sdk" }
+substrate-abi = { path = "../../substrate-abi" }

@@ -106,10 +106,11 @@ fn pl011_main() {
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
+    let dev = substrate_abi::device_info();
     let mut server = Pl011Server {
         self_ep,
         uart: Pl011Uart {
-            base: info.mmio_vaddr as usize,
+            base: dev.mmio_vaddr as usize,
         },
         facets,
         next_client_id: 1,

@@ -176,13 +176,14 @@ fn virtio_blk_main() {
     let mut facets = FacetTable::new();
     let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
 
+    let dev_info = substrate_abi::device_info();
     let dev = VirtioBlkDevice::discover_and_init(
-        info.mmio_vaddr as usize,
-        info.mmio_size as usize,
-        info.dma0_vaddr as usize,
-        info.dma0_paddr,
-        info.dma1_vaddr as usize,
-        info.dma1_paddr,
+        dev_info.mmio_vaddr as usize,
+        dev_info.mmio_size as usize,
+        dev_info.dma0_vaddr as usize,
+        dev_info.dma0_paddr,
+        dev_info.dma1_vaddr as usize,
+        dev_info.dma1_paddr,
     )
     .ok();
 
