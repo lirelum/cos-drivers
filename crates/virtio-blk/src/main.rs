@@ -432,21 +432,8 @@ impl BlockDevice for VirtioBlkServer {
         if buf_cap == CAP_NONE {
             return Err(IpcError::InvalidArg);
         }
-        let total_bytes = match self.validate_range(start_sector, sector_count) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = drop_cap(buf_cap);
-                return Err(e);
-            }
-        };
-
-        let (vaddr, mapped_size) = match buffer_map(buf_cap, true) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = drop_cap(buf_cap);
-                return Err(e);
-            }
-        };
+        let total_bytes = self.validate_range(start_sector, sector_count)?;
+        let (vaddr, mapped_size) = buffer_map(buf_cap, true)?;
 
         let res = if mapped_size < total_bytes {
             Err(IpcError::BufferTooSmall)
@@ -473,7 +460,6 @@ impl BlockDevice for VirtioBlkServer {
         };
 
         let _ = buffer_unmap(vaddr);
-        let _ = drop_cap(buf_cap);
         res
     }
 
@@ -486,21 +472,8 @@ impl BlockDevice for VirtioBlkServer {
         if buf_cap == CAP_NONE {
             return Err(IpcError::InvalidArg);
         }
-        let total_bytes = match self.validate_range(start_sector, sector_count) {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = drop_cap(buf_cap);
-                return Err(e);
-            }
-        };
-
-        let (vaddr, mapped_size) = match buffer_map(buf_cap, false) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = drop_cap(buf_cap);
-                return Err(e);
-            }
-        };
+        let total_bytes = self.validate_range(start_sector, sector_count)?;
+        let (vaddr, mapped_size) = buffer_map(buf_cap, false)?;
 
         let res = if mapped_size < total_bytes {
             Err(IpcError::BufferTooSmall)
@@ -527,7 +500,6 @@ impl BlockDevice for VirtioBlkServer {
         };
 
         let _ = buffer_unmap(vaddr);
-        let _ = drop_cap(buf_cap);
         res
     }
 }
@@ -595,11 +567,17 @@ fn virtio_blk_main() {
             }
         };
 
-        let send_len = match &res {
-            Ok((n, _)) => *n,
-            Err(_) => 0,
+        if req.recv_cap != CAP_NONE {
+            let _ = drop_cap(req.recv_cap);
+        }
+        let (send_len, sent_cap) = match &res {
+            Ok((n, c)) => (*n, *c),
+            Err(_) => (0, CAP_NONE),
         };
         req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
+        if sent_cap != CAP_NONE {
+            let _ = drop_cap(sent_cap);
+        }
     }
 }
 

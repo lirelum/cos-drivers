@@ -15,7 +15,7 @@ use cos_sdk::{
     BYTE_SINK_SCHEMA_HASH, ByteSink, CAP_NONE, CapHandle, FacetTable, IpcError, MAX_INLINE_PAYLOAD,
     OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH,
     SchemaHash, SerialFactory, dispatch_byte_sink, dispatch_owner_facet, dispatch_serial_factory,
-    mint_facet, recv_raw, reply_recv_raw, self_info,
+    drop_cap, mint_facet, recv_raw, reply_recv_raw, self_info,
 };
 
 const FACET_OWNER: u32 = 1;
@@ -155,12 +155,17 @@ fn pl011_main() {
             }
         };
 
-        let send_len = match &res {
-            Ok((n, _)) => *n,
-            Err(_) => 0,
+        if req.recv_cap != CAP_NONE {
+            let _ = drop_cap(req.recv_cap);
+        }
+        let (send_len, sent_cap) = match &res {
+            Ok((n, c)) => (*n, *c),
+            Err(_) => (0, CAP_NONE),
         };
-        let _ = CAP_NONE;
         req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
+        if sent_cap != CAP_NONE {
+            let _ = drop_cap(sent_cap);
+        }
     }
 }
 
