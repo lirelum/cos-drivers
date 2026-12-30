@@ -3,4 +3,6 @@ resolver = "3"
 members = [
     "crates/pl011",
     "crates/virtio-blk",
+    "crates/virtio-mmio",
+    "crates/virtio-rng",
 ]

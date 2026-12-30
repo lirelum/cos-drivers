@@ -1,0 +1,12 @@
+[package]
+name = "virtio-mmio"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+cos-sdk = { path = "../../../cos-sdk/crates/cos-sdk" }

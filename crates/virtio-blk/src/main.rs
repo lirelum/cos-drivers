@@ -2,8 +2,7 @@
 #![no_main]
 
 //! The VirtIO MMIO v2 driver serves synchronous sector I/O over shared buffers.
-//! The owner mints a `BlockFactory`, which opens a separately badged
-//! `BlockDevice` for each client.
+//! The owner mints a `BlockFactory`, which opens a `BlockDevice` for each client.
 
 mod device;
 
@@ -25,6 +24,11 @@ const FACET_FACTORY: u32 = 2;
 const FACET_BLOCK_DEVICE: u32 = 3;
 const FACET_DRIVER: u32 = 4;
 
+// Clients share one badge for each interface, so opening more takes no space.
+const BADGE_FACTORY: u64 = OWNER_FACET_BADGE + 1;
+const BADGE_BLOCK_DEVICE: u64 = OWNER_FACET_BADGE + 2;
+const BADGE_DRIVER: u64 = OWNER_FACET_BADGE + 3;
+
 enum Operation {
     Read,
     Write,
@@ -33,8 +37,7 @@ enum Operation {
 struct VirtioBlkServer {
     self_ep: CapHandle,
     dev: Option<VirtioBlkDevice>,
-    facets: FacetTable<32>,
-    next_client_id: u64,
+    facets: FacetTable<4>,
 }
 
 impl VirtioBlkServer {
@@ -93,16 +96,12 @@ impl VirtioBlkServer {
 impl OwnerFacet for VirtioBlkServer {
     fn mint_facet(&mut self, schema_hash: SchemaHash, _config: u64) -> Result<CapHandle, IpcError> {
         if schema_hash == DRIVER_SCHEMA_HASH {
-            let badge = self.facets.allocate(DRIVER_SCHEMA_HASH, FACET_DRIVER, 0)?;
-            return mint_facet(self.self_ep, badge, true);
+            return mint_facet(self.self_ep, BADGE_DRIVER, true);
         }
         if schema_hash != BLOCK_FACTORY_SCHEMA_HASH {
             return Err(IpcError::InterfaceMismatch);
         }
-        let badge = self
-            .facets
-            .allocate(BLOCK_FACTORY_SCHEMA_HASH, FACET_FACTORY, 0)?;
-        mint_facet(self.self_ep, badge, false)
+        mint_facet(self.self_ep, BADGE_FACTORY, false)
     }
 
     fn interface_count(&mut self) -> Result<u32, IpcError> {
@@ -121,13 +120,8 @@ impl OwnerFacet for VirtioBlkServer {
 
 impl BlockFactory for VirtioBlkServer {
     fn open_device(&mut self) -> Result<CapHandle, IpcError> {
-        let client_id = self.next_client_id;
-        self.next_client_id += 1;
-        let badge =
-            self.facets
-                .allocate(BLOCK_DEVICE_SCHEMA_HASH, FACET_BLOCK_DEVICE, client_id)?;
         // BlockDevice methods accept incoming `Buffer` capabilities, so grant = true.
-        mint_facet(self.self_ep, badge, true)
+        mint_facet(self.self_ep, BADGE_BLOCK_DEVICE, true)
     }
 }
 
@@ -185,13 +179,23 @@ impl Driver for VirtioBlkServer {
 fn virtio_blk_main() {
     let self_ep = self_info().self_endpoint;
     let mut facets = FacetTable::new();
-    let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
+    for (badge, schema, kind) in [
+        (OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER),
+        (BADGE_FACTORY, BLOCK_FACTORY_SCHEMA_HASH, FACET_FACTORY),
+        (
+            BADGE_BLOCK_DEVICE,
+            BLOCK_DEVICE_SCHEMA_HASH,
+            FACET_BLOCK_DEVICE,
+        ),
+        (BADGE_DRIVER, DRIVER_SCHEMA_HASH, FACET_DRIVER),
+    ] {
+        let _ = facets.insert_fixed(badge, schema, kind, 0);
+    }
 
     let mut server = VirtioBlkServer {
         self_ep,
         dev: None,
         facets,
-        next_client_id: 1,
     };
 
     let mut req_buf = [0u8; MAX_INLINE_PAYLOAD];

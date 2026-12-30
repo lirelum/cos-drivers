@@ -10,3 +10,4 @@ bench = false
 
 [dependencies]
 cos-sdk = { path = "../../../cos-sdk/crates/cos-sdk" }
+virtio-mmio = { path = "../virtio-mmio" }

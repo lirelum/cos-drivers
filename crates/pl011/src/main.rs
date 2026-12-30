@@ -4,33 +4,64 @@
 //! PL011 UART driver. `Driver::attach` maps the registers of the device it is
 //! given.
 //!
-//! The owner mints a `SerialFactory`, which opens a separately badged
-//! `ByteSink` for each client. The driver expands LF to CRLF on output.
+//! The owner mints a `SerialFactory`, which opens a `ByteSink` for output and a
+//! `ByteSource` for input. The driver expands LF to CRLF on output. Input is
+//! raw, and reading returns `WouldBlock` when nothing has arrived. All readers
+//! take from the same input, so only one object should hold a `ByteSource`.
 
 use core::ptr;
 
 use cos_sdk::{
-    BYTE_SINK_SCHEMA_HASH, ByteSink, CAP_NONE, CapHandle, DRIVER_SCHEMA_HASH, DeviceClient, Driver,
-    FacetTable, IpcError, MAX_INLINE_PAYLOAD, OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH,
-    OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH, SchemaHash, SerialFactory, dispatch_byte_sink,
-    dispatch_driver, dispatch_owner_facet, dispatch_serial_factory, drop_cap, map_device_region,
-    mint_facet, recv_raw, reply_recv_raw, self_info,
+    BYTE_SINK_SCHEMA_HASH, BYTE_SOURCE_SCHEMA_HASH, ByteSink, ByteSource, CAP_NONE, CapHandle,
+    DRIVER_SCHEMA_HASH, DeviceClient, Driver, FacetTable, IpcError, MAX_INLINE_PAYLOAD,
+    OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, OwnerFacet, SERIAL_FACTORY_SCHEMA_HASH, SchemaHash,
+    SerialFactory, dispatch_byte_sink, dispatch_byte_source, dispatch_driver, dispatch_owner_facet,
+    dispatch_serial_factory, drop_cap, erase, map_device_region, mint_facet, recv_raw,
+    reply_recv_raw, self_info,
 };
 
 const FACET_OWNER: u32 = 1;
 const FACET_FACTORY: u32 = 2;
 const FACET_BYTE_SINK: u32 = 3;
 const FACET_DRIVER: u32 = 4;
+const FACET_BYTE_SOURCE: u32 = 5;
+
+// Clients share one badge for each interface, so opening more takes no space.
+const BADGE_FACTORY: u64 = OWNER_FACET_BADGE + 1;
+const BADGE_BYTE_SINK: u64 = OWNER_FACET_BADGE + 2;
+const BADGE_DRIVER: u64 = OWNER_FACET_BADGE + 3;
+const BADGE_BYTE_SOURCE: u64 = OWNER_FACET_BADGE + 4;
 
 const PL011_DR_OFFSET: usize = 0x000;
 const PL011_FR_OFFSET: usize = 0x018;
+const PL011_FR_RXFE: u32 = 1 << 4;
 const PL011_FR_TXFF: u32 = 1 << 5;
+const PL011_LCRH_OFFSET: usize = 0x02C;
+const PL011_LCRH_8N1_FIFO: u32 = 0b111 << 4;
+const PL011_CR_OFFSET: usize = 0x030;
+const PL011_CR_ENABLE: u32 = 1 | 1 << 8 | 1 << 9; // UART, transmit, receive
 
 struct Pl011Uart {
     base: usize,
 }
 
 impl Pl011Uart {
+    fn new(base: usize) -> Self {
+        unsafe {
+            ptr::write_volatile((base + PL011_LCRH_OFFSET) as *mut u32, PL011_LCRH_8N1_FIFO);
+            ptr::write_volatile((base + PL011_CR_OFFSET) as *mut u32, PL011_CR_ENABLE);
+        }
+        Self { base }
+    }
+
+    fn get_byte(&self) -> Option<u8> {
+        unsafe {
+            let fr = ptr::read_volatile((self.base + PL011_FR_OFFSET) as *const u32);
+            (fr & PL011_FR_RXFE == 0)
+                .then(|| ptr::read_volatile((self.base + PL011_DR_OFFSET) as *const u32) as u8)
+        }
+    }
+
     fn put_byte(&self, b: u8) {
         unsafe {
             let fr = (self.base + PL011_FR_OFFSET) as *const u32;
@@ -55,27 +86,22 @@ impl Pl011Uart {
 struct Pl011Server {
     self_ep: CapHandle,
     uart: Option<Pl011Uart>,
-    facets: FacetTable<32>,
-    next_client_id: u64,
+    facets: FacetTable<5>,
 }
 
 impl OwnerFacet for Pl011Server {
     fn mint_facet(&mut self, schema_hash: SchemaHash, _config: u64) -> Result<CapHandle, IpcError> {
         if schema_hash == DRIVER_SCHEMA_HASH {
-            let badge = self.facets.allocate(DRIVER_SCHEMA_HASH, FACET_DRIVER, 0)?;
-            return mint_facet(self.self_ep, badge, true);
+            return mint_facet(self.self_ep, BADGE_DRIVER, true);
         }
         if schema_hash != SERIAL_FACTORY_SCHEMA_HASH {
             return Err(IpcError::InterfaceMismatch);
         }
-        let badge = self
-            .facets
-            .allocate(SERIAL_FACTORY_SCHEMA_HASH, FACET_FACTORY, 0)?;
-        mint_facet(self.self_ep, badge, false)
+        mint_facet(self.self_ep, BADGE_FACTORY, false)
     }
 
     fn interface_count(&mut self) -> Result<u32, IpcError> {
-        Ok(3)
+        Ok(4)
     }
 
     fn interface_at(&mut self, index: u32) -> Result<SchemaHash, IpcError> {
@@ -83,6 +109,7 @@ impl OwnerFacet for Pl011Server {
             0 => Ok(SERIAL_FACTORY_SCHEMA_HASH),
             1 => Ok(BYTE_SINK_SCHEMA_HASH),
             2 => Ok(DRIVER_SCHEMA_HASH),
+            3 => Ok(BYTE_SOURCE_SCHEMA_HASH),
             _ => Err(IpcError::InvalidArg),
         }
     }
@@ -90,13 +117,12 @@ impl OwnerFacet for Pl011Server {
 
 impl SerialFactory for Pl011Server {
     fn open_byte_sink(&mut self) -> Result<CapHandle, IpcError> {
-        let client_id = self.next_client_id;
-        self.next_client_id += 1;
-        let badge = self
-            .facets
-            .allocate(BYTE_SINK_SCHEMA_HASH, FACET_BYTE_SINK, client_id)?;
-        // ByteSink never accepts incoming capabilities, so grant = false.
-        mint_facet(self.self_ep, badge, false)
+        // Neither stream accepts incoming capabilities, so grant = false.
+        mint_facet(self.self_ep, BADGE_BYTE_SINK, false)
+    }
+
+    fn open_byte_source(&mut self) -> Result<CapHandle, IpcError> {
+        mint_facet(self.self_ep, BADGE_BYTE_SOURCE, false)
     }
 }
 
@@ -110,13 +136,30 @@ impl ByteSink for Pl011Server {
     }
 }
 
+impl ByteSource for Pl011Server {
+    fn read(&mut self, out: &mut [u8]) -> Result<u32, IpcError> {
+        let uart = self.uart.as_ref().ok_or(IpcError::Internal)?;
+        let mut len = 0;
+        while len < out.len()
+            && let Some(byte) = uart.get_byte()
+        {
+            out[len] = byte;
+            len += 1;
+        }
+        if len == 0 && !out.is_empty() {
+            return Err(IpcError::WouldBlock);
+        }
+        Ok(len as u32)
+    }
+}
+
 impl Driver for Pl011Server {
     fn attach(&mut self, device: CapHandle) -> Result<(), IpcError> {
         if self.uart.is_some() {
             return Err(IpcError::Busy);
         }
         let (base, _) = map_device_region(DeviceClient::from_cap(device).registers()?)?;
-        self.uart = Some(Pl011Uart { base });
+        self.uart = Some(Pl011Uart::new(base));
         Ok(())
     }
 }
@@ -124,13 +167,24 @@ impl Driver for Pl011Server {
 fn pl011_main() {
     let self_ep = self_info().self_endpoint;
     let mut facets = FacetTable::new();
-    let _ = facets.insert_fixed(OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER, 0);
+    for (badge, schema, kind) in [
+        (OWNER_FACET_BADGE, OWNER_FACET_SCHEMA_HASH, FACET_OWNER),
+        (BADGE_FACTORY, SERIAL_FACTORY_SCHEMA_HASH, FACET_FACTORY),
+        (BADGE_BYTE_SINK, BYTE_SINK_SCHEMA_HASH, FACET_BYTE_SINK),
+        (BADGE_DRIVER, DRIVER_SCHEMA_HASH, FACET_DRIVER),
+        (
+            BADGE_BYTE_SOURCE,
+            BYTE_SOURCE_SCHEMA_HASH,
+            FACET_BYTE_SOURCE,
+        ),
+    ] {
+        let _ = facets.insert_fixed(badge, schema, kind, 0);
+    }
 
     let mut server = Pl011Server {
         self_ep,
         uart: None,
         facets,
-        next_client_id: 1,
     };
 
     let mut req_buf = [0u8; MAX_INLINE_PAYLOAD];
@@ -166,6 +220,13 @@ fn pl011_main() {
                             req.recv_cap,
                             &mut reply_buf,
                         ),
+                        FACET_BYTE_SOURCE => dispatch_byte_source(
+                            &mut server,
+                            req.method_id,
+                            payload,
+                            req.recv_cap,
+                            &mut reply_buf,
+                        ),
                         FACET_DRIVER => dispatch_driver(
                             &mut server,
                             req.method_id,
@@ -184,7 +245,10 @@ fn pl011_main() {
             let _ = drop_cap(req.recv_cap);
         }
         let (send_len, sent_cap) = res.unwrap_or((0, CAP_NONE));
+        // Requests and replies may hold secrets, so keep them no longer than needed.
+        erase(&mut req_buf[..req.payload_len as usize]);
         req = reply_recv_raw(self_ep, res, &reply_buf[..send_len], &mut req_buf);
+        erase(&mut reply_buf[..send_len]);
         if sent_cap != CAP_NONE {
             let _ = drop_cap(sent_cap);
         }
